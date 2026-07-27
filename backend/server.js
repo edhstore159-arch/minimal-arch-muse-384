@@ -17,12 +17,12 @@ import {
   downloadMediaMessage,
 } from "@whiskeysockets/baileys";
 
-const SUPABASE_URL = process.env.SUPABASE_URL || "https://kzlxysxvvlupjtrmxqmb.supabase.co";
+const SUPABASE_URL = process.env.SUPABASE_URL || "https://uzzbgjwpfxokagrvmdoa.supabase.co";
 const SUPABASE_ANON_KEY =
   process.env.SUPABASE_ANON_KEY ||
   process.env.VITE_SUPABASE_PUBLISHABLE_KEY ||
   process.env.VITE_SUPABASE_ANON_KEY ||
-  "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJIUzI1NiIsInJlZiI6Imt6bHh5c3h2dmx1cGp0cm14cW1iIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NzY4OTM3MDUsImV4cCI6MjA5MjQ2OTcwNX0.iU5enYnsJExOHtbwpJKQ4bMGZS8hzQIURi6T2y2EQVM";
+  "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InV6emJnandwZnhva2FncnZtZG9hIiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODQyNDk2NzgsImV4cCI6MjA5OTgyNTY3OH0.4lX8OydcmKTx_U2A0MvMCs1-ZBKpQUcKFjSFsNfBttc";
 
 async function transcribeAudioBuffer(buffer, mimetype = "audio/ogg") {
   if (!SUPABASE_ANON_KEY) throw new Error("SUPABASE_ANON_KEY ausente no backend");
@@ -39,6 +39,30 @@ async function transcribeAudioBuffer(buffer, mimetype = "audio/ogg") {
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok) throw new Error(`transcribe ${resp.status}: ${JSON.stringify(data)}`);
   return data.text || data.transcript || "";
+}
+
+async function callChatAiFunction({ message, history = [], sessionId = null, userId = null, wantAudio = false, returnAnalysis = false, contact_phone = null }) {
+  if (!SUPABASE_URL || !SUPABASE_ANON_KEY) throw new Error("chat-ai indisponível: credenciais do backend ausentes");
+  const resp = await fetch(`${SUPABASE_URL}/functions/v1/chat-ai`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${SUPABASE_ANON_KEY}`,
+      apikey: SUPABASE_ANON_KEY,
+    },
+    body: JSON.stringify({
+      message,
+      history,
+      session_id: sessionId,
+      user_id: userId,
+      want_audio: wantAudio,
+      return_analysis: returnAnalysis,
+      contact_phone,
+    }),
+  });
+  const data = await resp.json().catch(async () => ({ error: await resp.text().catch(() => "Erro desconhecido") }));
+  if (!resp.ok) throw new Error(`chat-ai ${resp.status}: ${data?.error || JSON.stringify(data)}`);
+  return data;
 }
 
 // ---- Ponte para Ollama (via ngrok) usada pelo bot do Baileys ----
@@ -780,6 +804,26 @@ async function autoReply(jid, userText, contactName) {
     return;
   }
   const history = aiHistory.get(jid) || [];
+  const phoneDigits = jidToPhone(jid);
+
+  // TENTATIVA 1: chat-ai Edge Function (Supabase) — Claude Sonnet via Emergent com fallback completo
+  try {
+    const chatData = await callChatAiFunction({ message: userText, history, sessionId: phoneDigits, contact_phone: phoneDigits, returnAnalysis: true });
+    const reply = cleanRepeatedText(removeTemporalLeaks(String(chatData?.response || ""), userText));
+    if (reply) {
+      history.push({ role: "user", content: userText });
+      history.push({ role: "assistant", content: reply });
+      aiHistory.set(jid, history);
+      const sent = await sendBotText(jid, reply, { source: "chat_ai" });
+      recordAutoReply({ step: "sent", jid, attempt: sent.attempt, provider: chatData?.ai_provider || "chat_ai", model: chatData?.ai_model || null, reply: reply.slice(0, 200) });
+      if (shouldScheduleWaitFollowUp(reply)) scheduleWaitFollowUp(jid, contactName);
+      return;
+    }
+  } catch (e) {
+    recordAutoReply({ step: "chat_ai_fail", jid, error: e?.message || String(e) });
+  }
+
+  // TENTATIVA 2: fallback local (Ollama/Emergent/Lovable direto)
   const lastReplies = recentAssistantReplies(history);
   const antiRepetitionContext = lastReplies.length
     ? `\nANTI-REPETIÇÃO OPERACIONAL:\nÚltimas respostas enviadas:\n${lastReplies.map((item, index) => `${index + 1}. ${item}`).join("\n")}\nNão repita nenhuma delas; avance a conversa respondendo à última mensagem do cliente.`
@@ -789,7 +833,7 @@ async function autoReply(jid, userText, contactName) {
     ...history,
     { role: "user", content: userText },
   ];
-  recordAutoReply({ step: "ai_request", jid, providers: ["ollama", OPENAI_API_KEY && "openai", EMERGENT_API_KEY && "emergent", LOVABLE_API_KEY && "lovable"].filter(Boolean) });
+  recordAutoReply({ step: "ai_request_fallback", jid, providers: ["ollama", OPENAI_API_KEY && "openai", EMERGENT_API_KEY && "emergent", LOVABLE_API_KEY && "lovable"].filter(Boolean) });
   let result = await callAI(messagesPayload, { temperature: 0.72 });
   const usedFallback = !result.ok;
   let rawReply = usedFallback ? buildLocalLegalReply(jid, userText, contactName) : result.reply;
