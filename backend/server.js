@@ -526,22 +526,44 @@ async function callAI(messagesPayload, options = {}) {
 }
 
 async function generateCreativeImage(prompt) {
-  if (!LOVABLE_API_KEY) return { ok: false, error: "LOVABLE_API_KEY ausente no backend do Render." };
-  const resp = await fetch("https://ai.gateway.lovable.dev/v1/images/generations", {
-    method: "POST",
-    headers: { "Lovable-API-Key": LOVABLE_API_KEY, "Content-Type": "application/json" },
-    body: JSON.stringify({
-      model: "openai/gpt-image-2",
-      prompt: `Arte quadrada profissional para redes sociais de um escritório de advocacia brasileiro. Tema: ${prompt}. Visual elegante, jurídico, humano, sem texto, sem letras, sem marcas d'água.`,
-      quality: "low",
-      size: "1024x1024",
-      stream: false,
-    }),
-  });
-  const data = await resp.json().catch(async () => ({ error: await resp.text().catch(() => "Erro desconhecido") }));
-  if (!resp.ok) return { ok: false, status: resp.status, error: data?.error || JSON.stringify(data) };
-  const b64 = data?.data?.[0]?.b64_json;
-  return b64 ? { ok: true, b64_json: b64 } : { ok: false, error: "Sem imagem gerada." };
+  // Tenta Lovable primeiro (se disponível)
+  if (LOVABLE_API_KEY) {
+    try {
+      const resp = await fetch("https://ai.gateway.lovable.dev/v1/images/generations", {
+        method: "POST",
+        headers: { "Lovable-API-Key": LOVABLE_API_KEY, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          model: "openai/gpt-image-2",
+          prompt: `Arte quadrada profissional para redes sociais de um escritório de advocacia brasileiro. Tema: ${prompt}. Visual elegante, jurídico, humano, sem texto, sem letras, sem marcas d'água.`,
+          quality: "low",
+          size: "1024x1024",
+          stream: false,
+        }),
+      });
+      const data = await resp.json().catch(async () => ({ error: await resp.text().catch(() => "Erro desconhecido") }));
+      if (resp.ok) {
+        const b64 = data?.data?.[0]?.b64_json;
+        if (b64) return { ok: true, b64_json: b64 };
+      }
+      console.warn("[creatives] Lovable failed, trying Pollinations:", data?.error || resp.status);
+    } catch (e) {
+      console.warn("[creatives] Lovable error, trying Pollinations:", e?.message);
+    }
+  }
+
+  // Fallback para Pollinations (funciona sem chave)
+  try {
+    const fullPrompt = `Professional square social media art for a Brazilian law firm. Theme: ${prompt}. Elegant, legal, human visual, no text, no letters, no watermarks.`;
+    const encodedPrompt = encodeURIComponent(fullPrompt);
+    const imageUrl = `https://image.pollinations.ai/prompt/${encodedPrompt}?width=1024&height=1024&nologo=true`;
+    const imgResp = await fetch(imageUrl);
+    if (!imgResp.ok) throw new Error(`Pollinations HTTP ${imgResp.status}`);
+    const arrayBuffer = await imgResp.arrayBuffer();
+    const b64 = Buffer.from(arrayBuffer).toString("base64");
+    return b64 ? { ok: true, b64_json: b64 } : { ok: false, error: "Sem imagem gerada." };
+  } catch (e) {
+    return { ok: false, error: `Pollinations: ${e?.message || String(e)}` };
+  }
 }
 
 const autoReplyDebug = { last: null, history: [] };
@@ -1549,6 +1571,7 @@ app.get("/api/creatives", (_req, res) => {
 
 app.post("/api/creatives/generate", async (req, res) => {
   const topic = req.body?.topic || req.body?.title || req.body?.prompt || "post jurídico";
+  const provider = req.body?.provider || "auto";
   const result = await generateCreativeImage(topic).catch((e) => ({ ok: false, error: e?.message || String(e) }));
   const item = {
     id: `creative-${Date.now()}`,
