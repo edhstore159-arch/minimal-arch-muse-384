@@ -21,6 +21,8 @@ export default function WhatsAppSettings() {
   const [cfg, setCfg] = useState(null);
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
+  const [testingAI, setTestingAI] = useState(false);
+  const [aiTestResult, setAiTestResult] = useState(null);
   const [testResult, setTestResult] = useState(null);
   const [qrImg, setQrImg] = useState(null);
   const [loadingQr, setLoadingQr] = useState(false);
@@ -152,8 +154,10 @@ export default function WhatsAppSettings() {
       delete payload.updated_at;
       await api.put("/whatsapp/config", payload);
       toast.success("Configuração salva");
+      return true;
     } catch (e) {
       toast.error("Erro ao salvar");
+      return false;
     } finally {
       setSaving(false);
     }
@@ -328,6 +332,22 @@ export default function WhatsAppSettings() {
     }
   };
 
+  const testAIModel = async () => {
+    setTestingAI(true);
+    setAiTestResult(null);
+    try {
+      if (!(await save())) return;
+      const { data } = await api.get("/whatsapp/ai-test");
+      setAiTestResult(data);
+      if (data?.ok) toast.success(`Modelo ${data.ai_model} respondeu corretamente.`);
+      else toast.error(data?.result?.error || "O modelo selecionado não respondeu.");
+    } catch (e) {
+      toast.error(e?.response?.data?.error || "Erro ao testar o modelo de IA.");
+    } finally {
+      setTestingAI(false);
+    }
+  };
+
   const copyHook = (path) => {
     navigator.clipboard.writeText(`${webhookBase}/${path}`);
     toast.success("Webhook copiado");
@@ -376,6 +396,7 @@ export default function WhatsAppSettings() {
 
   const up = (k, v) => setCfg({ ...cfg, [k]: v });
   const isBaileys = cfg.provider === "baileys";
+  const selectedAIModel = cfg.ai_models?.find((model) => model.value === (cfg.ai_model || "grok-3-mini"));
   const sanitizeDiagText = (s) =>
     typeof s === "string"
       ? s
@@ -832,7 +853,7 @@ export default function WhatsAppSettings() {
                 )}
               </div>
               <p className="text-sm text-nude-500 mt-1">
-                Responde automaticamente as mensagens recebidas usando GPT-4o Mini (Emergent LLM).
+                Responde automaticamente usando o modelo de nuvem selecionado: {selectedAIModel?.label || "Grok 3 Mini (xAI)"}.
               </p>
               <p className="text-xs text-nude-400 mt-1">
                 Para ativar: clique no switch ao lado → o botão fica laranja → clique em <strong>Salvar</strong> no topo.
@@ -843,6 +864,42 @@ export default function WhatsAppSettings() {
               onCheckedChange={(v) => up("bot_enabled", v)}
               data-testid="bot-toggle"
             />
+          </div>
+          <div className="mb-4">
+            <Label htmlFor="wa-ai-model">Modelo de resposta</Label>
+            <div className="flex flex-col sm:flex-row gap-2 mt-1.5">
+              <select
+                id="wa-ai-model"
+                value={cfg.ai_model || "grok-3-mini"}
+                onChange={(e) => up("ai_model", e.target.value)}
+                className="w-full h-9 px-2 rounded-md border border-nude-200 bg-white text-sm"
+                data-testid="wa-ai-model"
+              >
+                {(cfg.ai_models || []).map((model) => (
+                  <option key={model.value} value={model.value}>
+                    {model.label}{model.configured ? "" : " — chave não configurada"}
+                  </option>
+                ))}
+              </select>
+              <Button type="button" variant="outline" onClick={testAIModel} disabled={testingAI} data-testid="wa-ai-test">
+                {testingAI ? <><Loader2 className="w-4 h-4 mr-2 animate-spin" />Testando IA...</> : "Testar modelo"}
+              </Button>
+            </div>
+            <p className="text-xs text-nude-500 mt-1.5">
+              Grok é o padrão. As chaves ficam no backend e nunca são enviadas ao navegador.
+            </p>
+            {selectedAIModel && !selectedAIModel.configured && (
+              <p className="text-xs text-amber-700 mt-1" data-testid="wa-ai-key-warning">
+                Configure {selectedAIModel.provider === "xai" ? "XAI_API_KEY" : "a chave de API desse provedor"} nas variáveis de ambiente do backend. Até lá, as respostas usarão o fallback disponível.
+              </p>
+            )}
+            {aiTestResult && (
+              <p className={`text-xs mt-1 ${aiTestResult.ok ? "text-emerald-700" : "text-rose-700"}`} data-testid="wa-ai-test-result">
+                {aiTestResult.ok
+                  ? `Modelo ${aiTestResult.ai_model} respondeu: ${aiTestResult.result?.reply || "OK"}`
+                  : `Falha em ${aiTestResult.ai_model}: ${aiTestResult.result?.error || "sem resposta"}`}
+              </p>
+            )}
           </div>
           <div>
             <div className="flex items-center justify-between mb-1.5">
