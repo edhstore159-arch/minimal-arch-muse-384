@@ -202,7 +202,8 @@ let reconnectingSince = null;
 let lastOpenAt = null;
 let lastDisconnectCode = null;
 let manualLogoutRequested = false;
-let whatsappConfig = { provider: "baileys", bot_enabled: true };
+const DEFAULT_AI_MODEL = "grok-3-mini";
+let whatsappConfig = { provider: "baileys", bot_enabled: true, ai_model: DEFAULT_AI_MODEL };
 let qrEnsurePromise = null;
 let lastQrEnsureAt = 0;
 
@@ -278,6 +279,14 @@ const EMERGENT_BASE_URL =
 const EMERGENT_MODEL = process.env.EMERGENT_MODEL || "gpt-4o-mini";
 const LOVABLE_API_KEY = process.env.LOVABLE_API_KEY || process.env.VITE_LOVABLE_API_KEY || "";
 const AI_MODEL = process.env.AI_MODEL || "google/gemini-3-flash-preview";
+const XAI_API_KEY = process.env.XAI_API_KEY || "";
+const AI_MODEL_OPTIONS = [
+  { value: "grok-3-mini", label: "Grok 3 Mini (xAI)", provider: "xai", model: "grok-3-mini", endpoint: "https://api.x.ai/v1/chat/completions", apiKey: XAI_API_KEY },
+  { value: "grok-3", label: "Grok 3 (xAI)", provider: "xai", model: "grok-3", endpoint: "https://api.x.ai/v1/chat/completions", apiKey: XAI_API_KEY },
+  { value: "gpt-4o-mini", label: "GPT-4o Mini (OpenAI)", provider: "openai", model: "gpt-4o-mini", endpoint: `${OPENAI_BASE_URL.replace(/\/$/, "")}/chat/completions`, apiKey: OPENAI_API_KEY },
+  { value: "gemini-3-flash-preview", label: "Gemini 3 Flash (Lovable)", provider: "lovable-gemini", model: "google/gemini-3-flash-preview", endpoint: "https://ai.gateway.lovable.dev/v1/chat/completions", apiKey: LOVABLE_API_KEY },
+  { value: "auto", label: "Automático (provedores configurados)", provider: "auto", model: null, endpoint: null, apiKey: null },
+];
 const AI_REQUEST_TIMEOUT_MS = Number(process.env.AI_REQUEST_TIMEOUT_MS || 45000);
 const AUTO_REPLY_SEND_TIMEOUT_MS = Number(process.env.AUTO_REPLY_SEND_TIMEOUT_MS || 20000);
 const AUTO_REPLY_RETRY_EVERY_MS = Number(process.env.AUTO_REPLY_RETRY_EVERY_MS || 10000);
@@ -303,6 +312,10 @@ const SECRETARY_SYSTEM_PROMPT = [
   "- Nunca diga que está consultando sites, tribunais ou bancos de dados em tempo real.",
   "- Responda perguntas gerais, educacionais e informativas normalmente, mantendo tom cordial e humano.",
   "- Em casos sensíveis, demonstre acolhimento antes de perguntar algo.",
+  "- Antes de responder, analise internamente a intenção, os fatos informados, o que ainda é incerto e se há urgência. Não exponha raciocínio interno passo a passo.",
+  "- Responda primeiro ao que a pessoa perguntou, com uma conclusão clara e uma justificativa breve em linguagem simples.",
+  "- Não use perguntas genéricas ou um roteiro fixo por número de mensagens. Faça no máximo uma pergunta complementar, somente quando a resposta depender de uma informação que ainda falta.",
+  "- Se faltarem dados para concluir, diga claramente o que ainda não é possível afirmar e pergunte apenas o dado mais importante. Não invente fatos nem apresente suposições como certezas.",
   "",
   "Memória e contexto da conversa:",
   "- Use todo o histórico disponível para manter continuidade no atendimento.",
@@ -525,6 +538,57 @@ async function callAI(messagesPayload, options = {}) {
   return { ok: false, error: "Todos os provedores de IA configurados falharam.", attempts, ...attempts[attempts.length - 1] };
 }
 
+async function callSelectedAIModel(modelId, messagesPayload, options = {}) {
+  const selected = AI_MODEL_OPTIONS.find((model) => model.value === modelId);
+  if (!selected || selected.provider === "auto") {
+    return { ok: false, provider: selected?.provider || "unknown", error: "Modelo de IA inválido." };
+  }
+  if (!selected.apiKey) {
+    return { ok: false, provider: selected.provider, model: selected.model, error: `A chave do provedor ${selected.provider} não está configurada no backend.` };
+  }
+
+  const headers = selected.provider === "lovable-gemini"
+    ? { "Lovable-API-Key": selected.apiKey, "Content-Type": "application/json" }
+    : { Authorization: `Bearer ${selected.apiKey}`, "Content-Type": "application/json" };
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), AI_REQUEST_TIMEOUT_MS);
+  try {
+    const response = await fetch(selected.endpoint, {
+      method: "POST",
+      headers,
+      signal: controller.signal,
+      body: JSON.stringify({
+        model: selected.model,
+        messages: messagesPayload,
+        ...(typeof options.temperature === "number" ? { temperature: options.temperature } : {}),
+        ...(selected.value === "grok-3-mini" ? { reasoning_effort: "high" } : {}),
+      }),
+    });
+    if (!response.ok) {
+      return {
+        ok: false,
+        provider: selected.provider,
+        model: selected.model,
+        status: response.status,
+        error: (await response.text()).slice(0, 500),
+      };
+    }
+    const data = await response.json();
+    const reply = data?.choices?.[0]?.message?.content?.trim();
+    if (!reply) return { ok: false, provider: selected.provider, model: selected.model, error: "Resposta vazia do modelo." };
+    return { ok: true, provider: selected.provider, model: selected.model, reply: cleanRepeatedText(reply) };
+  } catch (error) {
+    return {
+      ok: false,
+      provider: selected.provider,
+      model: selected.model,
+      error: error?.name === "AbortError" ? `Tempo esgotado após ${AI_REQUEST_TIMEOUT_MS}ms aguardando ${selected.provider}.` : error?.message || String(error),
+    };
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
 async function generateCreativeImage(prompt) {
   // Tenta Lovable primeiro (se disponível)
   if (LOVABLE_API_KEY) {
@@ -609,18 +673,24 @@ const pendingAutoReplies = [];
 let processingAutoReplyQueue = false;
 
 function buildLocalLegalReply(jid, userText, contactName) {
-  const history = aiHistory.get(jid) || [];
-  const userTurns = history.filter((m) => m.role === "user").length + 1;
   const name = String(contactName || "cliente").split(" ")[0];
   const txt = String(userText || "").toLowerCase();
-  if (/urgente|pris[aã]o|audi[eê]ncia|prazo|intima[cç][aã]o|mandado|medida protetiva/.test(txt)) {
-    return `${name}, entendi a urgência. Vou sinalizar seu caso para a equipe agora; por favor me envie sua cidade/estado e um resumo breve do que aconteceu.`;
+  if (/^(oi|ol[aá]|bom dia|boa tarde|boa noite|tudo bem)[!.? ]*$/i.test(txt)) {
+    return "Olá! Sou a secretária da Kênia Garcia. Como posso ajudar?";
   }
-  if (userTurns <= 1) return "Olá! Sou a secretária da Kênia Garcia. Como posso ajudar?";
-  if (userTurns === 2) return "Entendi. Quando isso aconteceu e qual foi o principal prejuízo ou preocupação para você?";
-  if (userTurns === 3) return "Certo. Existe algum prazo, audiência, notificação ou urgência nas próximas 24 a 72 horas?";
-  if (userTurns === 4) return "Obrigado. Para direcionar corretamente, qual é sua cidade e estado?";
-  return "Perfeito, já registrei as informações iniciais. Um advogado do escritório vai analisar e entrar em contato para orientar os próximos passos e agendar a consulta.";
+  if (/^(obrigad[oa]s?|valeu)[!.? ]*$/i.test(txt)) {
+    return `Por nada, ${name}. Se surgir outra dúvida, estou à disposição.`;
+  }
+  if (/\b(urgente|pris[aã]o|audi[eê]ncia|prazo|intima[cç][aã]o|mandado|medida protetiva)\b/i.test(txt)) {
+    return `${name}, entendi que pode haver urgência. Qual é o prazo ou a data da audiência e em qual cidade/estado você está?`;
+  }
+  if (/\b(div[oó]rcio|guarda|pens[aã]o|fam[ií]lia|invent[aá]rio|trabalhista|demiss[aã]o|rescis[aã]o|inss|aposentadoria|consumidor|cobran[cç]a|audi[eê]ncia|intima[cç][aã]o)\b/i.test(txt)) {
+    return `${name}, entendi. Para não te passar uma orientação imprecisa, me conte qual foi o principal acontecimento e quando ocorreu.`;
+  }
+  if (/\b(agendar|marcar|consulta)\b/i.test(txt)) {
+    return `${name}, posso ajudar com o agendamento. Qual é seu nome completo?`;
+  }
+  return `${name}, entendi sua mensagem. Para responder com segurança, pode me dizer qual é a sua dúvida principal ou o que você gostaria de resolver?`;
 }
 
 function queueAutoReply(jid, reply, meta = {}) {
@@ -820,15 +890,48 @@ async function analyzeLeadCase({ jid, contactName, history, lastUserText }) {
 }
 
 async function autoReply(jid, userText, contactName) {
-  recordAutoReply({ step: "trigger", jid, userText: String(userText || "").slice(0, 200), hasOpenAI: Boolean(OPENAI_API_KEY), hasEmergent: Boolean(EMERGENT_API_KEY), hasLovable: Boolean(LOVABLE_API_KEY), botEnabled: whatsappConfig.bot_enabled, connectionState });
+  recordAutoReply({ step: "trigger", jid, userText: String(userText || "").slice(0, 200), aiModel: whatsappConfig.ai_model || DEFAULT_AI_MODEL, hasXai: Boolean(XAI_API_KEY), hasOpenAI: Boolean(OPENAI_API_KEY), hasEmergent: Boolean(EMERGENT_API_KEY), hasLovable: Boolean(LOVABLE_API_KEY), botEnabled: whatsappConfig.bot_enabled, connectionState });
   if (!sock || connectionState !== "open") {
     recordAutoReply({ step: "skip_socket", jid, connectionState });
     return;
   }
   const history = aiHistory.get(jid) || [];
   const phoneDigits = jidToPhone(jid);
+  const selectedModel = whatsappConfig.ai_model || DEFAULT_AI_MODEL;
+  const lastReplies = recentAssistantReplies(history);
+  const antiRepetitionContext = lastReplies.length
+    ? `\nANTI-REPETIÇÃO OPERACIONAL:\nÚltimas respostas enviadas:\n${lastReplies.map((item, index) => `${index + 1}. ${item}`).join("\n")}\nNão repita nenhuma delas; avance a conversa respondendo à última mensagem do cliente.`
+    : "";
+  const messagesPayload = [
+    { role: "system", content: `${AI_SYSTEM_PROMPT}\n${saoPauloTemporalContext()}\nNome do contato: ${contactName || "Cliente"}.${antiRepetitionContext}` },
+    ...history,
+    { role: "user", content: userText },
+  ];
 
-  // TENTATIVA 1: chat-ai Edge Function (Supabase) — Claude Sonnet via Emergent com fallback completo
+  if (selectedModel !== "auto") {
+    const selectedResult = await callSelectedAIModel(selectedModel, messagesPayload, { temperature: 0.72 });
+    if (selectedResult.ok) {
+      const reply = cleanRepeatedText(removeTemporalLeaks(selectedResult.reply, userText));
+      if (reply) {
+        history.push({ role: "user", content: userText });
+        history.push({ role: "assistant", content: reply });
+        aiHistory.set(jid, history);
+        analyzeLeadCase({ jid, contactName, history, lastUserText: userText }).catch(() => {});
+        try {
+          const sent = await sendBotText(jid, reply, { source: selectedResult.provider });
+          recordAutoReply({ step: "sent", jid, attempt: sent.attempt, provider: selectedResult.provider, model: selectedResult.model, reply: reply.slice(0, 200) });
+          if (shouldScheduleWaitFollowUp(reply)) scheduleWaitFollowUp(jid, contactName);
+        } catch (error) {
+          queueAutoReply(jid, reply, { source: selectedResult.provider, reason: error?.message || String(error) });
+          recordAutoReply({ step: "send_queued_after_fail", jid, provider: selectedResult.provider, error: error?.message || String(error) });
+        }
+        return;
+      }
+    }
+    recordAutoReply({ step: "selected_model_fail", jid, model: selectedModel, provider: selectedResult.provider, error: selectedResult.error });
+  }
+
+  // Fallback em nuvem via Edge Function quando o modelo selecionado não estiver disponível.
   try {
     const chatData = await callChatAiFunction({ message: userText, history, sessionId: phoneDigits, contact_phone: phoneDigits, returnAnalysis: true });
     const reply = cleanRepeatedText(removeTemporalLeaks(String(chatData?.response || ""), userText));
@@ -846,15 +949,6 @@ async function autoReply(jid, userText, contactName) {
   }
 
   // TENTATIVA 2: fallback local (Ollama/Emergent/Lovable direto)
-  const lastReplies = recentAssistantReplies(history);
-  const antiRepetitionContext = lastReplies.length
-    ? `\nANTI-REPETIÇÃO OPERACIONAL:\nÚltimas respostas enviadas:\n${lastReplies.map((item, index) => `${index + 1}. ${item}`).join("\n")}\nNão repita nenhuma delas; avance a conversa respondendo à última mensagem do cliente.`
-    : "";
-  const messagesPayload = [
-    { role: "system", content: `${AI_SYSTEM_PROMPT}\n${saoPauloTemporalContext()}\nNome do contato: ${contactName || "Cliente"}.${antiRepetitionContext}` },
-    ...history,
-    { role: "user", content: userText },
-  ];
   recordAutoReply({ step: "ai_request_fallback", jid, providers: ["ollama", OPENAI_API_KEY && "openai", EMERGENT_API_KEY && "emergent", LOVABLE_API_KEY && "lovable"].filter(Boolean) });
   let result = await callAI(messagesPayload, { temperature: 0.72 });
   const usedFallback = !result.ok;
@@ -1292,13 +1386,30 @@ app.post("/api/legal-deadlines/:id/notify", async (req, res) => {
   }
 });
 
-app.get("/api/whatsapp/config", (_req, res) => res.json({ ...whatsappConfig, bot_prompt: AI_SYSTEM_PROMPT }));
+function whatsappConfigForClient() {
+  return {
+    ...whatsappConfig,
+    ai_models: AI_MODEL_OPTIONS.map(({ value, label, provider, model, apiKey }) => ({
+      value,
+      label,
+      provider,
+      model,
+      configured: provider === "auto" || Boolean(apiKey),
+    })),
+    bot_prompt: AI_SYSTEM_PROMPT,
+  };
+}
 
-// Teste rapido da chave de IA configurada no servidor
+app.get("/api/whatsapp/config", (_req, res) => res.json(whatsappConfigForClient()));
+
+// Testa o modelo selecionado sem expor credenciais do backend.
 app.get("/api/whatsapp/ai-test", async (_req, res) => {
-  const ollama = await refreshOllamaStatus().catch(() => ollamaStatus);
+  const selectedModel = whatsappConfig.ai_model || DEFAULT_AI_MODEL;
+  const ollama = selectedModel === "auto" ? await refreshOllamaStatus().catch(() => ollamaStatus) : ollamaStatus;
   const info = {
     ollama,
+    ai_model: selectedModel,
+    has_xai_key: Boolean(XAI_API_KEY),
     has_openai_key: Boolean(OPENAI_API_KEY),
     has_emergent_key: Boolean(EMERGENT_API_KEY),
     has_lovable_key: Boolean(LOVABLE_API_KEY),
@@ -1309,10 +1420,19 @@ app.get("/api/whatsapp/ai-test", async (_req, res) => {
     lovable_model: AI_MODEL,
     bot_enabled: whatsappConfig.bot_enabled,
   };
-  const result = await callAI([
-    { role: "system", content: "Responda apenas com a palavra OK." },
-    { role: "user", content: "ping" },
-  ]);
+  const testMessages = [
+    {
+      role: "system",
+      content: `${AI_SYSTEM_PROMPT}\nPara este teste, responda em até três frases: dê uma conclusão, explique brevemente o motivo e faça no máximo uma pergunta relevante.`,
+    },
+    {
+      role: "user",
+      content: "Fui demitida ontem depois de dois anos de trabalho e ainda não recebi os documentos. O que devo fazer agora?",
+    },
+  ];
+  const result = selectedModel === "auto"
+    ? await callAI(testMessages)
+    : await callSelectedAIModel(selectedModel, testMessages);
   res.json({ ok: result.ok, fallback: !result.ok, ...info, result });
 });
 
@@ -1328,6 +1448,8 @@ app.get("/api/whatsapp/ai-debug", (_req, res) => {
     qr_age_ms: status.qr_age_ms,
     qr_expires_in_s: status.qr_expires_in_s,
     qr_timeout_s: status.qr_timeout_s,
+    ai_model: whatsappConfig.ai_model || DEFAULT_AI_MODEL,
+    has_xai_key: Boolean(XAI_API_KEY),
     has_openai_key: Boolean(OPENAI_API_KEY),
     has_emergent_key: Boolean(EMERGENT_API_KEY),
     has_lovable_key: Boolean(LOVABLE_API_KEY),
@@ -1353,8 +1475,13 @@ app.get("/api/whatsapp/ollama-status", async (_req, res) => {
 
 
 app.put("/api/whatsapp/config", (req, res) => {
-  whatsappConfig = { ...whatsappConfig, ...(req.body || {}), bot_prompt: AI_SYSTEM_PROMPT };
-  res.json({ ...whatsappConfig, bot_prompt: AI_SYSTEM_PROMPT });
+  const updates = { ...(req.body || {}) };
+  delete updates.ai_models;
+  if (Object.hasOwn(updates, "ai_model") && !AI_MODEL_OPTIONS.some((model) => model.value === updates.ai_model)) {
+    return res.status(400).json({ error: "Modelo de IA inválido." });
+  }
+  whatsappConfig = { ...whatsappConfig, ...updates, bot_prompt: AI_SYSTEM_PROMPT };
+  res.json(whatsappConfigForClient());
 });
 
 // ---- Diagnostics ----

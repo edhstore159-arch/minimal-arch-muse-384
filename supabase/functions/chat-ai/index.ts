@@ -63,6 +63,10 @@ REGRAS GERAIS:
 - Se precisar usar um termo jurídico, explique de forma simples.
 - Seja educada, calma e acolhedora.
 - Não escreva textos longos.
+- Antes de responder, analise internamente a intenção, os fatos informados, o que ainda é incerto e se há urgência. Não exponha raciocínio interno passo a passo.
+- Responda primeiro ao que a pessoa perguntou, com uma conclusão clara e uma justificativa breve em linguagem simples.
+- Não use perguntas genéricas ou um roteiro fixo por número de mensagens. Faça no máximo uma pergunta complementar, somente quando a resposta depender de uma informação que ainda falta.
+- Se faltarem dados para concluir, diga claramente o que ainda não é possível afirmar e pergunte apenas o dado mais importante. Não invente fatos nem apresente suposições como certezas.
 - Não diga que é inteligência artificial, robô ou sistema.
 - Não informe data ou hora, a menos que o cliente peça.
 - Quando o cliente pedir data ou hora, responda normalmente com a informação atual.
@@ -172,14 +176,23 @@ function isNearDuplicateReply(reply: string, history: Array<{ role: string; cont
 
 function buildNonRepeatingFallback(userMessage: string, fmtDate: string, fmtTime: string): string {
   const text = String(userMessage || "").toLowerCase();
+  if (/^(oi|ol[aá]|bom dia|boa tarde|boa noite|tudo bem)[!.? ]*$/i.test(text)) {
+    return "Olá! Sou a secretária da Kênia Garcia. Como posso te ajudar hoje?";
+  }
   if (userAskedTemporalInfo(text)) return `Hoje é ${fmtDate}, e agora são ${fmtTime}.`;
-  if (/\b(agendar|marcar|consulta|reuni[aã]o|hor[aá]rio|atendimento)\b/i.test(text)) {
-    return "Claro. Para eu deixar a consulta registrada corretamente, me informe nome completo, telefone, e-mail, cidade/estado, área do caso, data e horário desejados.";
+  if (/^(obrigad[oa]s?|valeu)[!.? ]*$/i.test(text)) {
+    return "Por nada! Se surgir outra dúvida, estou à disposição.";
+  }
+  if (/\b(urgente|pris[aã]o|audi[eê]ncia|prazo|intima[cç][aã]o|mandado|medida protetiva)\b/i.test(text)) {
+    return "Entendi que pode haver urgência. Qual é o prazo ou a data da audiência e em qual cidade/estado você está?";
   }
   if (/\b(div[oó]rcio|guarda|pens[aã]o|fam[ií]lia|invent[aá]rio|trabalhista|demiss[aã]o|rescis[aã]o|inss|aposentadoria|consumidor|cobran[cç]a|audi[eê]ncia|intima[cç][aã]o)\b/i.test(text)) {
-    return "Entendi. Para eu direcionar melhor seu atendimento, me conte quando isso aconteceu, sua cidade/estado e se existe algum prazo ou audiência marcado.";
+    return "Entendi. Para não te passar uma orientação imprecisa, me conte qual foi o principal acontecimento e quando ocorreu.";
   }
-  return "Entendi. Para seguir sem repetir informações, me conte em poucas palavras o que aconteceu e qual ajuda você precisa agora.";
+  if (/\b(agendar|marcar|consulta|reuni[aã]o|hor[aá]rio|atendimento)\b/i.test(text)) {
+    return "Claro, posso ajudar com o agendamento. Qual é seu nome completo?";
+  }
+  return "Entendi sua mensagem. Para responder com segurança, pode me dizer qual é a sua dúvida principal ou o que você gostaria de resolver?";
 }
 
 function userAskedTemporalInfo(text: string): boolean {

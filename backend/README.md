@@ -17,6 +17,8 @@ Servidor Node/Express + Baileys que expõe `/api/whatsapp/*` para o frontend.
 
 > Alternativa: use **New + → Blueprint** apontando para o `backend/render.yaml` — todas as opções acima já estão definidas.
 
+Para usar o Grok como modelo padrão, configure `XAI_API_KEY` nas variáveis de ambiente do serviço backend no Render. O painel WhatsApp permite escolher Grok 3 Mini, Grok 3, GPT-4o Mini, Gemini 3 Flash ou o modo automático; as chaves ficam somente no backend. Sem a chave do modelo escolhido, o backend tenta o fallback de IA disponível.
+
 ## Conectar o frontend
 
 No serviço do frontend (Static Site), em **Environment**, adicione:
